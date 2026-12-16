@@ -1,69 +1,66 @@
-name: Fork community release
+name: Mirror upstream release
+# 本仓库不构建产物：直接把上游已发布的 TGZ 与 SHA256SUMS 原样镜像到本仓库 Release。
+# 上游的 Community release 只在上游仓库运行（job 里写死了仓库判断），
+# 这里补的是「本仓库也有可下载地址」这一环，产物字节与上游完全一致。
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 要发布的标签，例如 v1.8.7
-        required: true
+        description: 上游标签，例如 v1.8.9；留空则取上游最新发行
+        required: false
 permissions:
   contents: write
 concurrency:
-  group: fork-release-${{ github.ref }}
+  group: mirror-release-${{ github.event.inputs.tag || 'latest' }}
   cancel-in-progress: false
 jobs:
-  release:
+  mirror:
     if: github.repository != 'kingcharleslzy-ai/dsh-purge'
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM: kingcharleslzy-ai/dsh-purge
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: packages/purge-panel/package-lock.json
-      - run: npm ci --ignore-scripts --legacy-peer-deps
-      - run: npm --prefix packages/purge-panel ci --ignore-scripts --legacy-peer-deps
-      - run: npm run check:docs
-      - run: npm test
-      - run: npm run check:client
-      - run: npm run test:ui
-      - run: npm --prefix packages/purge-panel test
-      - run: npm pack --ignore-scripts && node scripts/smoke.mjs
-      - name: Build verified release assets
-        env:
-          REF: ${{ github.event.inputs.tag || github.ref_name }}
+      - name: Resolve upstream tag
+        id: tag
         run: |
           set -euo pipefail
-          version="$(node -p "require('./package.json').version")"
-          test "$REF" = "v$version"
-          test "$(head -n 1 release-notes.md)" = "# $version"
-          notes="docs/releases/$version.md"
-          test "$(head -n 1 "$notes")" = "# $version"
-          test "$(grep -cE '^# [0-9]+\.[0-9]+\.[0-9]+' "$notes")" = 1
-          test -n "$(tail -n +2 "$notes" | tr -d '[:space:]')"
-          test "$(node -p "require('./package.json').name")" = "dsh-purge-community"
-          npm pack --ignore-scripts
-          cp "dsh-purge-community-$version.tgz" dsh-purge-community.tgz
-          sha256sum "dsh-purge-community-$version.tgz" dsh-purge-community.tgz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          { echo "> 本版由 ${GITHUB_REPOSITORY} 在 GitHub Actions 上构建发布，内容同步上游 ${version}。"; echo; cat "$notes"; } > release-body.md
-      - name: Publish community release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REF: ${{ github.event.inputs.tag || github.ref_name }}
-        run: |
-          set -euo pipefail
-          version="$(node -p "require('./package.json').version")"
-          assets="dsh-purge-community-$version.tgz dsh-purge-community.tgz SHA256SUMS.txt"
-          if gh release view "$REF" >/dev/null 2>&1; then
-            gh release upload "$REF" $assets --clobber
-            gh release edit "$REF" --title "dsh-purge Community $version" --notes-file release-body.md
-          else
-            gh release create "$REF" $assets --verify-tag --title "dsh-purge Community $version" --notes-file release-body.md
+          tag="${{ github.event.inputs.tag }}"
+          if [ -z "$tag" ]; then
+            tag="$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)"
           fi
-          gh release view "$REF" --json tagName,assets --jq '.tagName, (.assets[] | "\(.name) \(.size)")'
+          case "$tag" in
+            v[0-9]*) ;;
+            *) echo "标签格式应为 v<版本号>，收到：$tag" >&2; exit 1 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "上游标签：$tag"
+      - name: Download and verify upstream assets
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.tag }}"
+          mkdir -p dist
+          gh release download "$tag" --repo "$UPSTREAM" --dir dist
+          ls -l dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Publish mirrored release
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.tag }}"
+          version="${tag#v}"
+          test -f "dist/dsh-purge-community-$version.tgz"
+          test -f "dist/dsh-purge-community.tgz"
+          gh release view "$tag" --repo "$UPSTREAM" --json body --jq .body > upstream-body.md
+          {
+            echo "> 本版为 ${GITHUB_REPOSITORY} 的镜像发布：产物原样取自上游 ${UPSTREAM} 的 ${tag}，已用上游 SHA256SUMS.txt 校验，本仓库未重新构建。"
+            echo
+            cat upstream-body.md
+          } > release-body.md
+          assets="dist/dsh-purge-community-$version.tgz dist/dsh-purge-community.tgz dist/SHA256SUMS.txt"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" $assets --clobber
+            gh release edit "$tag" --title "dsh-purge Community $version" --notes-file release-body.md
+          else
+            gh release create "$tag" $assets --title "dsh-purge Community $version" --notes-file release-body.md
+          fi
+          gh release view "$tag" --json tagName,assets --jq '.tagName, (.assets[] | "\(.name) \(.size) \(.digest)")'
